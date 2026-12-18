@@ -39,9 +39,24 @@ export const HTML_TO_MARKDOWN = String.raw`function toMarkdown(root) {
     return false;
   }
 
+  // Gemini renders LaTeX with KaTeX but keeps the source in data-math. Read
+  // the source: the rendered MathML text and the TeX annotation inside it
+  // otherwise both come out ("31∘C31^\circ\text{C}").
+  function mathOf(el) {
+    var cls = el.classList;
+    if (!cls) return null;
+    var tex = el.getAttribute("data-math");
+    if (tex == null) return null;
+    if (cls.contains("math-block")) return "\n\n$$\n" + tex + "\n$$\n\n";
+    if (cls.contains("math-inline")) return "$" + tex + "$";
+    return null;
+  }
+
   function inline(node) {
     if (node.nodeType === 3) return node.textContent.replace(/\s+/g, " ");
     if (node.nodeType !== 1 || skipped(node)) return "";
+    var math = mathOf(node);
+    if (math !== null) return math;
     var tag = node.tagName;
     var inner = "";
     for (var i = 0; i < node.childNodes.length; i++) inner += inline(node.childNodes[i]);
@@ -113,6 +128,11 @@ export const HTML_TO_MARKDOWN = String.raw`function toMarkdown(root) {
         continue;
       }
       if (ch.nodeType !== 1 || skipped(ch)) continue;
+      var chMath = mathOf(ch);
+      if (chMath !== null) {
+        out += chMath;
+        continue;
+      }
       var tag = ch.tagName;
       var m = /^H([1-6])$/.exec(tag);
       if (m) {

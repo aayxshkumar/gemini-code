@@ -135,14 +135,17 @@ export class TabPool {
         }
       }
 
-      // Next: any idle tab, preferring one with no thread worth keeping.
-      const idle = this.tabs.filter((t) => !t.busy).sort((a, b) => a.history.length - b.history.length)[0];
-      if (idle) {
-        idle.busy = true;
-        return { tab: idle };
+      // Next: an idle tab holding nothing worth keeping.
+      const empty = this.tabs.find((t) => !t.busy && t.history.length === 0);
+      if (empty) {
+        empty.busy = true;
+        return { tab: empty };
       }
 
-      // Next: grow the pool.
+      // Next: grow the pool rather than wipe a live thread. Claude Code sends
+      // short side requests (titles, checks) between turns of the main
+      // conversation; taking the main thread's tab for one of those made the
+      // next real turn start over from scratch with the whole history.
       if (this.tabs.length + this.spawning < this.size) {
         this.spawning++;
         try {
@@ -155,6 +158,13 @@ export class TabPool {
         } finally {
           this.spawning--;
         }
+      }
+
+      // Pool full: reuse the idle tab with the least invested in it.
+      const idle = this.tabs.filter((t) => !t.busy).sort((a, b) => a.history.length - b.history.length)[0];
+      if (idle) {
+        idle.busy = true;
+        return { tab: idle };
       }
 
       return undefined;

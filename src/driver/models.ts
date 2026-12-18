@@ -52,7 +52,8 @@ export const MODELS: ModelChoice[] = [
     name: "Flash-Lite",
     aliases: ["fastest", "flash-lite", "lite"],
     hint: "fastest, lightest",
-    matches: (t) => /flash[\s-]?lite/i.test(t),
+    // "Everyday help" is the lightest entry in the newest picker.
+    matches: (t) => /flash[\s-]?lite/i.test(t) || /^\s*everyday help/i.test(t),
   },
   {
     name: "Thinking",
@@ -76,9 +77,10 @@ export const MODELS: ModelChoice[] = [
     // everyday help" / "High thinking — Complex problem solving" with no
     // model family named at all. Match both, or tabs on the newer menu
     // silently stay on whatever model they started with.
-    // A third variant has no Flash at all, only "Auto", so that's what the
-    // default means there.
-    matches: (t) => (/flash/i.test(t) && !/lite/i.test(t)) || /standard thinking|everyday help/i.test(t) || /^auto\b/i.test(t),
+    // The newest picker (Dec 2026) has no Flash at all: "Auto" is its
+    // default, so the default alias means Auto there.
+    matches: (t) =>
+      (/flash/i.test(t) && !/lite/i.test(t)) || /standard thinking/i.test(t) || /^auto\b|adapts to your needs/i.test(t),
   },
   {
     name: "Pro",
@@ -87,7 +89,7 @@ export const MODELS: ModelChoice[] = [
     // The blurb rule is for the menu with unnamed tiers; a "<version>
     // Thinking" entry can carry the same blurb and is not Pro.
     matches: (t) =>
-      /\bpro\b/i.test(t) || (/high thinking|complex problem/i.test(t) && !THINKING_MODEL_RE.test(t.split("\n")[0])),
+      /\bpro\b/i.test(t) || (/high thinking|complex problem|code & complex work/i.test(t) && !THINKING_MODEL_RE.test(t.split("\n")[0])),
     fallbacks: ["thinking"],
   },
   {

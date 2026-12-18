@@ -6,6 +6,7 @@
  *
  *   GET  /v1/models
  *   POST /v1/chat/completions   (streaming, images and function calling)
+ *   POST /v1/messages           (Anthropic Messages API, for Claude Code)
  *   GET  /health
  *
  * No dependencies: node:http is enough for three routes, and it keeps the
@@ -19,9 +20,19 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { GeminiDriver } from "../driver/GeminiDriver.js";
 import { QueueAbortedError, QueueFullError, QueueTimeoutError, TabPool, type PooledTab } from "./tabPool.js";
+import {
+  aliasForClaudeModel,
+  anthropicId,
+  anthropicMessage,
+  fromAnthropic,
+  toAnthropicContent,
+  validateAnthropic,
+  type AnthropicRequest,
+} from "./anthropic.js";
 import { fetchImage, ImageFetchError, IMAGE_DEADLINE_MS, MAX_IMAGE_BYTES, redactUrl, type ImageFetchOptions } from "./imageFetch.js";
 import {
   API_MODELS,
+  attachedPromptNote,
   buildContinuationPrompt,
   buildFreshPrompt,
   estimateTokens,
@@ -67,6 +78,12 @@ const MAX_IMAGES = 10;
 const STOP_RETRY_MS = 10_000;
 /** What a busy server asks clients to wait before retrying. */
 const RETRY_AFTER_SECONDS = "30";
+/**
+ * Prompts longer than this go to Gemini as an attached file. The web composer
+ * accepts more, but filling it with ~100 KB (a Claude Code request) is slow
+ * and pushes the UI; a file upload is quicker and Gemini reads it fully.
+ */
+const INLINE_PROMPT_CHARS = Math.max(1_000, Number(process.env.GEMINI_CODE_API_INLINE_CHARS ?? 20_000));
 
 export function isLoopback(host: string): boolean {
   return host === "127.0.0.1" || host === "::1" || host === "localhost";
@@ -190,6 +207,8 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
   }
 
   const pool = new TabPool(opts.driver, opts.tabs, opts.log);
+  /** Models the account turned out not to have (locked plan tiers). Not retried. */
+  const unavailableModels = new Set<string>();
   const created = Math.floor(Date.now() / 1000);
 
   const server = createServer(async (req, res) => {
@@ -207,7 +226,7 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
         }
         res.setHeader("Access-Control-Allow-Origin", origin);
         res.setHeader("Vary", "Origin");
-        res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+        res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version");
         res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
       }
       if (req.method === "OPTIONS") {
@@ -223,7 +242,8 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
 
       if (opts.apiKey) {
         const auth = req.headers.authorization ?? "";
-        const given = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+        const xKey = req.headers["x-api-key"];
+        const given = auth.startsWith("Bearer ") ? auth.slice(7) : typeof xKey === "string" ? xKey : "";
         if (!keyMatches(given, opts.apiKey)) {
           throw new HttpError(401, "Invalid or missing API key (Authorization: Bearer <key>).", "authentication_error");
         }
@@ -248,7 +268,25 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
         const body = await readBody(req);
         const invalid = validateRequest(body);
         if (invalid) throw new HttpError(400, invalid);
-        await chatCompletion(body as ChatRequest, res, started);
+        await openaiCompletion(body as ChatRequest, res, started);
+        return;
+      }
+
+      if (req.method === "POST" && route === "/v1/messages") {
+        if (!/application\/json/i.test(req.headers["content-type"] ?? "")) {
+          throw new HttpError(415, "Content-Type must be application/json.");
+        }
+        const body = await readBody(req);
+        const invalid = validateAnthropic(body);
+        if (invalid) throw new HttpError(400, invalid);
+        await anthropicMessages(body as AnthropicRequest, res, started);
+        return;
+      }
+
+      if (req.method === "POST" && route === "/v1/messages/count_tokens") {
+        const body = (await readBody(req)) as AnthropicRequest;
+        const text = JSON.stringify([body.system ?? "", body.messages ?? [], body.tools ?? []]);
+        sendJson(res, 200, { input_tokens: estimateTokens(text) });
         return;
       }
 
@@ -259,12 +297,20 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
         return;
       }
       const e = err instanceof HttpError ? err : new HttpError(500, (err as Error).message.split("\n")[0], "server_error");
+      const anthropic = url.pathname.startsWith("/v1/messages");
       if (res.headersSent) {
         // Mid-stream: the status is already sent, so report it in-band.
         if (!res.writableEnded) {
-          res.write(`data: ${JSON.stringify({ error: { message: e.message, type: e.type } })}\n\n`);
+          res.write(
+            anthropic
+              ? `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: e.message } })}\n\n`
+              : `data: ${JSON.stringify({ error: { message: e.message, type: e.type } })}\n\n`
+          );
           res.end();
         }
+      } else if (anthropic) {
+        await drainRequest(req);
+        sendJson(res, e.status, { type: "error", error: { type: e.type, message: e.message } }, e.headers);
       } else {
         // An early refusal (401, 403, 415…) comes before the body is read.
         // Closing with it unread resets the connection, and on macOS the
@@ -280,13 +326,36 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
   // timeout (5 min) would cut those off mid-reply.
   server.requestTimeout = 0;
 
-  async function chatCompletion(request: ChatRequest, res: ServerResponse, started: number): Promise<void> {
-    const alias = modelAliasFor(request.model);
+  interface ChatResult {
+    assistant: ChatMessage;
+    markdown: string;
+    calls?: ToolCall[];
+    modelId: string;
+    promptTokens: number;
+    completionTokens: number;
+    continued: boolean;
+  }
+
+  interface RunOptions {
+    /** Called once the prompt is in Gemini: streams send their headers here. */
+    onStart?: () => void;
+    /** Text as it's written (only when no tools: with tools the whole reply decides call vs answer). */
+    onText?: (delta: string) => void;
+    /** Called every few seconds while waiting, so streams can send keep-alives. */
+    onWaiting?: () => void;
+    /** Rewrites tool-call ids into the caller's id format (Anthropic wants toolu_…). */
+    callId?: () => string;
+  }
+
+  /**
+   * One request through one Gemini tab: queue for a tab (continuing its
+   * thread when the request extends it), send, wait, read back. Shared by the
+   * OpenAI and Anthropic routes, which only differ in wire format.
+   */
+  async function runChat(request: ChatRequest, res: ServerResponse, run: RunOptions, alias = modelAliasFor(request.model)): Promise<ChatResult> {
     const modelId = API_MODELS.find((m) => m.alias === alias)?.id ?? `gemini-web-${alias}`;
     const tools = request.tool_choice === "none" ? [] : request.tools ?? [];
     const tKey = toolsKey(request);
-    const id = newId("chatcmpl");
-    const stamp = Math.floor(Date.now() / 1000);
 
     // The client hanging up — an aborted stream, a closed socket — is how
     // SDKs cancel. Without this a cancelled request kept its tab busy until
@@ -309,8 +378,9 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
       throw err;
     }
     const tab: PooledTab = lease.tab;
-    const imageDir = path.join(tmpdir(), "gemini-code-api", id);
+    const workDir = path.join(tmpdir(), "gemini-code-api", newId("req"));
     let ok = false;
+    let keepAlive: ReturnType<typeof setInterval> | undefined;
     /** Once the prompt is in Gemini, a retry would send it twice: errors say so. */
     let promptSent = false;
     /** Whether the tab's thread was touched (a refused image leaves it as it was). */
@@ -339,75 +409,87 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
     };
 
     try {
-      let prompt: string;
-      let images: string[];
-      const fresh = !lease.continuation;
-      if (lease.continuation) {
-        prompt = buildContinuationPrompt(lease.continuation);
-        images = lease.continuation.flatMap((m) => imagesOf(m.content));
-      } else {
-        prompt = buildFreshPrompt(request);
-        images = request.messages.flatMap((m) => imagesOf(m.content));
-      }
+      let continued = !!lease.continuation;
 
-      // Images first, before anything touches the tab: a refused or slow
-      // image then costs nothing, and the thread is left as it was.
-      const files = await materializeImages(
-        images,
-        imageDir,
-        { remote: opts.remoteImages !== false, allowPrivate: opts.privateImages === true, seams: opts.imageFetch },
-        gone.signal
-      );
-      checkGone();
-
-      touched = true;
-      if (fresh) await tab.driver.newConversation();
-
-      if (tab.model !== alias && !isEnterprise()) {
-        try {
-          await tab.driver.setModel(alias);
-          tab.model = alias;
-        } catch (err) {
-          // Still answer on whatever model is selected — better than failing.
-          opts.log(`couldn't select model ${alias}: ${(err as Error).message.split("\n")[0]}`);
+      const prepare = async () => {
+        let prompt: string;
+        let images: string[];
+        if (continued) {
+          prompt = buildContinuationPrompt(lease.continuation!, tools.length > 0);
+          images = lease.continuation!.flatMap((m) => imagesOf(m.content));
+        } else {
+          prompt = buildFreshPrompt(request);
+          images = request.messages.flatMap((m) => imagesOf(m.content));
         }
-      }
 
+        // Images first, before anything touches the tab: a refused or slow
+        // image then costs nothing, and the thread is left as it was.
+        const files = await materializeImages(
+          images,
+          workDir,
+          { remote: opts.remoteImages !== false, allowPrivate: opts.privateImages === true, seams: opts.imageFetch },
+          gone.signal
+        );
+        checkGone();
+
+        touched = true;
+        if (!continued) await tab.driver.newConversation();
+
+        if (tab.model !== alias && !isEnterprise() && !unavailableModels.has(alias)) {
+          try {
+            await tab.driver.setModel(alias);
+          } catch (err) {
+            // Answer on whatever model is selected rather than fail, and
+            // never try it again: a model the account can't use cost every
+            // later request (and every new tab) seconds in the picker.
+            unavailableModels.add(alias);
+            opts.log(`couldn't select model ${alias}, using the current one: ${(err as Error).message.split("\n")[0]}`);
+          }
+        }
+        tab.model = alias;
+
+        let message = prompt;
+        if (prompt.length > INLINE_PROMPT_CHARS) {
+          await mkdir(workDir, { recursive: true });
+          const file = path.join(workDir, "request.md");
+          await writeFile(file, prompt, "utf8");
+          files.unshift(file);
+          message = attachedPromptNote("request.md", tools.length > 0);
+        }
+        return { prompt, message, files };
+      };
+
+      let { prompt, message, files } = await prepare();
       // Left while the tab was being prepared: the prompt is never sent.
       checkGone();
-      await tab.driver.sendPrompt(prompt, files.length ? { attachFile: files } : {});
+      try {
+        await tab.driver.sendPrompt(message, files.length ? { attachFile: files } : {});
+      } catch (err) {
+        if (gone.signal.aborted) throw err;
+        // A send that failed before reaching Gemini (an upload or click timing
+        // out) is safe to retry — but on a clean thread, since a half-attached
+        // file or a leftover draft would otherwise ride along.
+        opts.log(`send failed, retrying on a fresh thread: ${(err as Error).message.split("\n").slice(0, 4).join(" / ")}`);
+        continued = false;
+        ({ prompt, message, files } = await prepare());
+        checkGone();
+        await tab.driver.sendPrompt(message, files.length ? { attachFile: files } : {});
+      }
       promptSent = true;
       if (gone.signal.aborted) void stopGemini();
 
-      const streaming = request.stream === true;
-      const chunk = (delta: Record<string, unknown>, finish: string | null = null) => ({
-        id,
-        object: "chat.completion.chunk",
-        created: stamp,
-        model: modelId,
-        choices: [{ index: 0, delta, finish_reason: finish }],
-      });
-      const write = (payload: unknown) => {
-        if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(payload)}\n\n`);
-      };
+      run.onStart?.();
+      if (run.onWaiting) keepAlive = setInterval(run.onWaiting, 5_000);
 
       let sent = "";
-      if (streaming) {
-        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-        write(chunk({ role: "assistant", content: "" }));
-        if (!tools.length) {
-          // Text can go out as it's written. With tools we have to see the
-          // whole reply first to know whether it's a call or an answer.
-          await tab.driver.streamResponse((md) => {
-            const delta = streamableDelta(sent, md, false);
-            if (delta) {
-              sent += delta;
-              write(chunk({ content: delta }));
-            }
-          });
-        } else {
-          await tab.driver.waitForResponseComplete();
-        }
+      if (run.onText && !tools.length) {
+        await tab.driver.streamResponse((md) => {
+          const delta = streamableDelta(sent, md, false);
+          if (delta) {
+            sent += delta;
+            run.onText!(delta);
+          }
+        });
       } else {
         await tab.driver.waitForResponseComplete();
       }
@@ -415,56 +497,30 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
       checkGone();
       const raw = await tab.driver.getLastResponse();
       const markdown = (await tab.driver.getLastResponseMarkdown().catch(() => "")) || raw.text;
-      const calls: ToolCall[] | undefined = tools.length ? parseToolCalls(raw, tools) : undefined;
+      let calls: ToolCall[] | undefined = tools.length ? parseToolCalls(raw, tools) : undefined;
+      if (calls && run.callId) calls = calls.map((c) => ({ ...c, id: run.callId!() }));
+      if (run.onText && !calls) {
+        const rest = sent ? streamableDelta(sent, markdown, true) : markdown;
+        if (rest) run.onText(rest);
+      }
       const assistant: ChatMessage = calls
         ? { role: "assistant", content: null, tool_calls: calls }
         : { role: "assistant", content: markdown };
-      const finish = calls ? "tool_calls" : "stop";
-
-      const promptText = request.messages.map((m) => textOf(m.content)).join("\n");
-      const usage = {
-        prompt_tokens: estimateTokens(promptText),
-        completion_tokens: estimateTokens(calls ? JSON.stringify(calls) : markdown),
-        total_tokens: 0,
-      };
-      usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
-
-      if (streaming) {
-        if (calls) {
-          write(
-            chunk({
-              tool_calls: calls.map((c, index) => ({ index, id: c.id, type: "function", function: c.function })),
-            })
-          );
-        } else {
-          const rest = sent ? streamableDelta(sent, markdown, true) : markdown;
-          if (rest) write(chunk({ content: rest }));
-        }
-        write(chunk({}, finish));
-        if (request.stream_options?.include_usage) {
-          write({ id, object: "chat.completion.chunk", created: stamp, model: modelId, choices: [], usage });
-        }
-        if (!res.writableEnded) res.end("data: [DONE]\n\n");
-      } else {
-        sendJson(res, 200, {
-          id,
-          object: "chat.completion",
-          created: stamp,
-          model: modelId,
-          choices: [{ index: 0, message: assistant, finish_reason: finish, logprobs: null }],
-          usage,
-        });
-      }
 
       // The thread now holds this exchange; the next request that extends it
       // can continue here instead of starting over.
       tab.history = [...request.messages, assistant];
       tab.toolsKey = tKey;
       ok = true;
-      opts.log(
-        `chat ${modelId}${streaming ? " stream" : ""}${calls ? ` -> ${calls.length} tool call(s)` : ""}` +
-          `${lease.continuation ? " (continued thread)" : ""} ${((Date.now() - started) / 1000).toFixed(1)}s`
-      );
+      return {
+        assistant,
+        markdown,
+        calls,
+        modelId,
+        continued,
+        promptTokens: estimateTokens(request.messages.map((m) => textOf(m.content)).join("\n")),
+        completionTokens: estimateTokens(calls ? JSON.stringify(calls) : markdown),
+      };
     } catch (err) {
       if (gone.signal.aborted && !(err instanceof HttpError)) throw new ClientGoneError("the client went away");
       // After the prompt reached Gemini, an SDK retry would send it again.
@@ -474,6 +530,7 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
       }
       throw err;
     } finally {
+      if (keepAlive) clearInterval(keepAlive);
       gone.signal.removeEventListener("abort", onGone);
       res.off("close", onClose);
       // The tab is released only once the driver call on it has returned and
@@ -483,8 +540,152 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
       // one that never touched the tab leaves it as it was.
       if (!ok && touched) pool.reset(tab);
       pool.release(tab);
-      await rm(imageDir, { recursive: true, force: true }).catch(() => undefined);
+      await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+
+  async function openaiCompletion(request: ChatRequest, res: ServerResponse, started: number): Promise<void> {
+    const id = newId("chatcmpl");
+    const stamp = Math.floor(Date.now() / 1000);
+    const streaming = request.stream === true;
+    let modelId = API_MODELS.find((m) => m.alias === modelAliasFor(request.model))?.id ?? "gemini-web";
+
+    const chunk = (delta: Record<string, unknown>, finish: string | null = null) => ({
+      id,
+      object: "chat.completion.chunk",
+      created: stamp,
+      model: modelId,
+      choices: [{ index: 0, delta, finish_reason: finish }],
+    });
+    const write = (payload: unknown) => {
+      if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const result = await runChat(
+      request,
+      res,
+      streaming
+        ? {
+            onStart: () => {
+              res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+              write(chunk({ role: "assistant", content: "" }));
+            },
+            onText: (delta) => write(chunk({ content: delta })),
+            // SSE comment lines keep proxies and clients from timing out.
+            onWaiting: () => {
+              if (!res.writableEnded && !res.destroyed) res.write(": keep-alive\n\n");
+            },
+          }
+        : {}
+    );
+    modelId = result.modelId;
+    const finish = result.calls ? "tool_calls" : "stop";
+    const usage = {
+      prompt_tokens: result.promptTokens,
+      completion_tokens: result.completionTokens,
+      total_tokens: result.promptTokens + result.completionTokens,
+    };
+
+    if (streaming) {
+      if (result.calls) {
+        write(chunk({ tool_calls: result.calls.map((c, index) => ({ index, id: c.id, type: "function", function: c.function })) }));
+      }
+      write(chunk({}, finish));
+      if (request.stream_options?.include_usage) {
+        write({ id, object: "chat.completion.chunk", created: stamp, model: modelId, choices: [], usage });
+      }
+      if (!res.writableEnded) res.end("data: [DONE]\n\n");
+    } else {
+      sendJson(res, 200, {
+        id,
+        object: "chat.completion",
+        created: stamp,
+        model: modelId,
+        choices: [{ index: 0, message: result.assistant, finish_reason: finish, logprobs: null }],
+        usage,
+      });
+    }
+    opts.log(
+      `chat ${modelId}${streaming ? " stream" : ""}${result.calls ? ` -> ${result.calls.length} tool call(s)` : ""}` +
+        `${result.continued ? " (continued thread)" : ""} ${((Date.now() - started) / 1000).toFixed(1)}s`
+    );
+  }
+
+  /** Anthropic Messages API — what Claude Code calls. */
+  async function anthropicMessages(body: AnthropicRequest, res: ServerResponse, started: number): Promise<void> {
+    const request = fromAnthropic(body);
+    const id = anthropicId("msg");
+    const model = body.model ?? "gemini-web";
+    const streaming = body.stream === true;
+    const alias = aliasForClaudeModel(body.model);
+
+    const event = (type: string, data: Record<string, unknown>) => {
+      if (!res.writableEnded && !res.destroyed) res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+    };
+
+    if (!streaming) {
+      const result = await runChat(request, res, { callId: () => anthropicId("toolu") }, alias);
+      sendJson(
+        res,
+        200,
+        anthropicMessage({
+          id,
+          model,
+          content: toAnthropicContent(result.markdown, result.calls),
+          inputTokens: result.promptTokens,
+          outputTokens: result.completionTokens,
+        })
+      );
+      opts.log(`messages ${result.modelId}${result.calls ? ` -> ${result.calls.length} tool call(s)` : ""} ${((Date.now() - started) / 1000).toFixed(1)}s`);
+      return;
+    }
+
+    // Text streams as block 0; tool calls (known only at the end) follow.
+    let textOpen = false;
+    const openText = () => {
+      if (textOpen) return;
+      textOpen = true;
+      event("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+    };
+    const result = await runChat(
+      request,
+      res,
+      {
+        onStart: () => {
+          res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+          event("message_start", {
+            message: { ...anthropicMessage({ id, model, content: [], inputTokens: 0, outputTokens: 0 }), stop_reason: null },
+          });
+        },
+        onText: (delta) => {
+          openText();
+          event("content_block_delta", { index: 0, delta: { type: "text_delta", text: delta } });
+        },
+        onWaiting: () => event("ping", {}),
+        callId: () => anthropicId("toolu"),
+      },
+      alias
+    );
+
+    let index = 0;
+    if (result.calls?.length) {
+      for (const block of toAnthropicContent(result.markdown, result.calls)) {
+        event("content_block_start", { index, content_block: { type: "tool_use", id: block.id, name: block.name, input: {} } });
+        event("content_block_delta", { index, delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) } });
+        event("content_block_stop", { index });
+        index++;
+      }
+    } else {
+      openText();
+      event("content_block_stop", { index: 0 });
+    }
+    event("message_delta", {
+      delta: { stop_reason: result.calls?.length ? "tool_use" : "end_turn", stop_sequence: null },
+      usage: { input_tokens: result.promptTokens, output_tokens: result.completionTokens },
+    });
+    event("message_stop", {});
+    if (!res.writableEnded) res.end();
+    opts.log(`messages ${result.modelId} stream${result.calls ? ` -> ${result.calls.length} tool call(s)` : ""} ${((Date.now() - started) / 1000).toFixed(1)}s`);
   }
 
   await new Promise<void>((resolve, reject) => {

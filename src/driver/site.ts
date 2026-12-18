@@ -16,7 +16,13 @@
  * switch a running session without a restart.
  */
 
+import { geminiUrls } from "./geminiUrl.js";
+
+/** The consumer app's address: gemini.google.com, or GEMINI_CODE_URL for a corporate proxy. */
 export const CONSUMER_URL = "https://gemini.google.com/app";
+function consumerUrl(): string {
+  return geminiUrls().app;
+}
 
 /** Hosts Google serves Gemini Enterprise from. Others are accepted with a warning. */
 const KNOWN_ENTERPRISE_HOSTS = [/(^|\.)vertexaisearch\.cloud\.google\.com$/i, /(^|\.)gemini\.google$/i, /(^|\.)cloud\.google\.com$/i];
@@ -85,7 +91,7 @@ export function isEnterprise(): boolean {
 
 /** Where a fresh thread starts. */
 export function appUrl(): string {
-  return enterpriseLink()?.url ?? CONSUMER_URL;
+  return enterpriseLink()?.url ?? consumerUrl();
 }
 
 /** A short name for messages: "Gemini" or "Gemini Enterprise". */
@@ -106,7 +112,7 @@ export function isAppPage(pageUrl: string): boolean {
     return false;
   }
   const link = enterpriseLink();
-  if (!link) return /^gemini\.google\.com$/i.test(url.hostname);
+  if (!link) return geminiUrls().isGemini(pageUrl);
   if (url.hostname.toLowerCase() !== link.host) return false;
   return !link.cid || url.pathname.includes(`/cid/${link.cid}`);
 }

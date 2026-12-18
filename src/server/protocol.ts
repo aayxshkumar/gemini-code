@@ -222,19 +222,55 @@ export function buildFreshPrompt(req: ChatRequest): string {
   return parts.join("\n\n---\n\n");
 }
 
-/** Only the messages that are new since the thread's last reply. */
-export function buildContinuationPrompt(newMessages: ChatMessage[]): string {
-  return newMessages.map(deltaLine).filter(Boolean).join("\n\n");
+const TOOL_FORMAT_REMINDER =
+  'To call functions, reply with ONLY a code block containing {"tool_calls": [{"name": ..., "arguments": {...}}]}; ' +
+  "otherwise answer normally.";
+
+/**
+ * Only the messages that are new since the thread's last reply.
+ *
+ * With tools in play the format rule is repeated: it was stated once at the
+ * top of the thread, and in a long agent session (Claude Code runs dozens of
+ * turns) it drifts out of view and Gemini starts answering in prose.
+ */
+export function buildContinuationPrompt(newMessages: ChatMessage[], hasTools = false): string {
+  const body = newMessages.map(deltaLine).filter(Boolean).join("\n\n");
+  return hasTools ? `${body}\n\n(${TOOL_FORMAT_REMINDER})` : body;
+}
+
+/**
+ * What goes in the composer when the real prompt is sent as an attachment.
+ *
+ * Claude Code's first request is ~115 KB (12 tools, one with a 38 KB schema),
+ * far past what's sensible to type into the web composer. The full prompt
+ * travels as a file; this short note tells Gemini to treat it as the message.
+ */
+export function attachedPromptNote(fileName: string, hasTools: boolean): string {
+  return (
+    `My full message is in the attached file "${fileName}": instructions, ` +
+    `${hasTools ? "the functions you can call, " : ""}and the conversation so far. ` +
+    `Read all of it and reply to the last message in it, exactly as if it had been typed here.` +
+    (hasTools ? ` ${TOOL_FORMAT_REMINDER}` : "")
+  );
 }
 
 // --- continuation matching -------------------------------------------------
+
+/** Arguments compared by value: a client may re-serialize them with different spacing. */
+function normalizeArgs(args: string | undefined): string {
+  try {
+    return JSON.stringify(JSON.parse(args ?? "{}"));
+  } catch {
+    return args ?? "";
+  }
+}
 
 function messageKey(m: ChatMessage): string {
   return JSON.stringify([
     m.role === "developer" ? "system" : m.role,
     textOf(m.content).trim(),
     imagesOf(m.content).length,
-    (m.tool_calls ?? []).map((c) => [c.function?.name, c.function?.arguments]),
+    (m.tool_calls ?? []).map((c) => [c.function?.name, normalizeArgs(c.function?.arguments)]),
     m.tool_call_id ?? "",
   ]);
 }

@@ -99,6 +99,16 @@ async function testInteractiveBrowsing(): Promise<void> {
       assert.match(md, /^> This is a blockquote/m, "blockquote");
       assert.doesNotMatch(md, /Copy code|Download code|Python\n/, "UI chrome stays out");
       console.log("  ok - rebuilds markdown from a real reply's HTML");
+
+      // KaTeX keeps the TeX source in data-math; without reading it, both the
+      // rendered MathML text and the TeX annotation came out side by side.
+      await p.setContent(
+        '<div class="markdown"><p><span>It is </span><span class="math-inline" data-math="31^\\circ\\text{C}"><span class="katex"><span class="katex-mathml"><math><semantics><mrow><mn>31</mn></mrow><annotation encoding="application/x-tex">31^\\circ\\text{C}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">31°C</span></span></span><span>.</span></p>' +
+          '<div><div class="math-block" data-math="a^2 + b^2 = c^2"><span class="katex-display"><span class="katex">a2+b2=c2a^2 + b^2 = c^2</span></span></div></div></div>'
+      );
+      const math = (await p.evaluate(`(${HTML_TO_MARKDOWN})(document.querySelector(".markdown"))`)) as string;
+      assert.equal(math, "It is $31^\\circ\\text{C}$.\n\n$$\na^2 + b^2 = c^2\n$$");
+      console.log("  ok - math comes back as $TeX$, not rendered text plus source");
     } finally {
       await b.close();
     }

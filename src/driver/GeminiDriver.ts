@@ -19,9 +19,10 @@ import {
   type ModelMenu,
 } from "./models.js";
 import { HTML_TO_MARKDOWN } from "./markdown.js";
+import { geminiUrls } from "./geminiUrl.js";
 
-const GEMS_URL = "https://gemini.google.com/gems/view";
-const gemChatUrl = (id: string) => `https://gemini.google.com/gem/${id}`;
+const GEMS_URL = (): string => geminiUrls().gems;
+const gemChatUrl = (id: string): string => geminiUrls().gem(id);
 
 /**
  * Makes loopback addresses bypass any HTTP(S) proxy, by adding them to
@@ -315,7 +316,7 @@ export class GeminiDriver implements IGeminiDriver {
 
     const page = await context.newPage();
     try {
-      await page.goto(GEMS_URL, { waitUntil: "domcontentloaded" });
+      await page.goto(GEMS_URL(), { waitUntil: "domcontentloaded" });
       // The list renders client-side; wait for the first link rather than a
       // fixed sleep, but don't fail the whole call if there are none.
       await page.locator(selectors.gemLink).first().waitFor({ timeout: 20_000 }).catch(() => undefined);
@@ -756,7 +757,7 @@ export class GeminiDriver implements IGeminiDriver {
     // Wait for a VISIBLE item: the DOM can hold menu items from other,
     // closed menus, and waiting on the first one in document order timed
     // out even though the picker was open.
-    await page.locator(`${selectors.modeMenuItem} >> visible=true`).first().waitFor({ timeout: 10_000 }).catch(() => {
+    await page.locator(`${selectors.modeMenuItem} >> visible=true`).first().waitFor({ timeout: 4_000 }).catch(() => {
       throw new Error("Model picker didn't open — recalibrate selectors.modePicker/modeMenuItem.");
     });
   }
@@ -838,6 +839,10 @@ export class GeminiDriver implements IGeminiDriver {
    */
   async setModel(wanted: string): Promise<string> {
     const page = this.requirePage();
+    // Already on it: skip the picker. Opening it costs a couple of seconds,
+    // and the API server calls this for every fresh request.
+    const current = await this.getCurrentModel();
+    if (menuRowMatches(wanted, current)) return current;
     await this.openModePicker();
     const items = page.locator(selectors.modeMenuItem);
 
@@ -986,6 +991,34 @@ export class GeminiDriver implements IGeminiDriver {
   }
 
   /**
+   * Closes a plan upsell dialog if one is showing.
+   *
+   * Clicking a model the account doesn't have opens "Unlock 4 Carbon —
+   * Upgrade / Not now". It sits over the page, so the next click (the upload
+   * button, say) waits out its timeout and the request fails. Only ever the
+   * decline button: this must never press "Upgrade".
+   */
+  private async dismissUpsell(appearMs = 2_000): Promise<void> {
+    const page = this.requirePage();
+    const dialog = page.getByRole("dialog").filter({ hasText: /upgrade|unlock/i });
+    // After a click the dialog animates in, so give it a moment; otherwise
+    // just look (a 0 timeout would mean "wait forever" to Playwright).
+    const shown =
+      appearMs > 0
+        ? await dialog
+            .first()
+            .waitFor({ state: "visible", timeout: appearMs })
+            .then(() => true)
+            .catch(() => false)
+        : await dialog.first().isVisible().catch(() => false);
+    if (!shown) return;
+    const decline = dialog.first().getByRole("button", { name: /^(not now|no thanks|maybe later|close|dismiss)$/i });
+    if (await decline.count()) await decline.first().click({ timeout: 3_000 }).catch(() => undefined);
+    else await page.keyboard.press("Escape").catch(() => undefined);
+    await dialog.first().waitFor({ state: "hidden", timeout: 3_000 }).catch(() => undefined);
+  }
+
+  /**
    * page.goto() for a tab that may carry the close guard: disarms it first,
    * so our own navigation doesn't raise a "Leave site?" dialog. The init
    * script re-arms it on the new document.
@@ -1064,6 +1097,9 @@ export class GeminiDriver implements IGeminiDriver {
     // previous turn — without it the loop re-parsed the last turn's tool call and
     // executed it a second time ("it's sending multiple times").
     this.responseCountBeforeSend = await this.countResponses();
+
+    // An upsell left open over the page would swallow every click below.
+    await this.dismissUpsell(0);
 
     // A previous reply that is still streaming (or a worker's reply the
     // loop read early) turns the send button into "Stop", and nothing we

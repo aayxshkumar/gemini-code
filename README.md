@@ -387,6 +387,7 @@ raw `GEMINI_CODE_*` name from the table.
 | `GEMINI_CODE_STALL_TURNS` | `8` | failing turns before it's told to change approach |
 | `GEMINI_CODE_REPEAT_FAILURES` | `3` | identical failures before the same |
 | `GEMINI_CODE_PROFILE` | `~/.gemini-code/profile` | Chrome profile dir |
+| `GEMINI_CODE_URL` | `https://gemini.google.com` | Gemini address, for companies that serve it from their own URL (e.g. `https://gemini.google.com.<proxy>`). A host or a full `/app` link works |
 | `GEMINI_CODE_RESPONSE_TIMEOUT_MS` | `300000` | how long to wait for a reply |
 | `GEMINI_CODE_TURN_RETRIES` | `2` | re-sends before a turn fails |
 | `GEMINI_CODE_WORKER_RETRIES` | `1` | worker retries in a fresh tab |
@@ -477,6 +478,27 @@ curl http://127.0.0.1:8787/v1/chat/completions -H "Content-Type: application/jso
   -d '{"model":"gemini-web-thinking","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
+**Claude Code** works too. It speaks Anthropic's Messages API, which the server also
+serves at `/v1/messages`:
+
+```bash
+gemini-code serve
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ANTHROPIC_AUTH_TOKEN=anything claude
+```
+
+Tested with Claude Code 2.1 against a live session: it creates, runs and edits files
+through its own tools, each turn continuing the same Gemini thread. Worth knowing:
+
+- Claude Code's first request is ~110 KB (its system prompt plus a dozen tool schemas).
+  Anything over `GEMINI_CODE_API_INLINE_CHARS` (20,000) goes to Gemini as an attached
+  `request.md` instead of being typed into the box.
+- `opus` maps to the top model, `haiku` to the lightest, everything else to the default.
+  A model your plan doesn't include is noted once and skipped, not retried per request.
+- Claude Code sends small side requests (titles, summaries) next to each turn. Those take
+  a second tab so they don't wipe the main conversation; `--tabs` caps how many open, and
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` turns most of them off.
+- Expect roughly 10-20 s per turn: slower than the real API.
+
 **What's supported** (all tested with the official OpenAI Python SDK against a live
 session):
 
@@ -484,6 +506,7 @@ session):
 | --- | --- |
 | `GET /v1/models` | `gemini-web-thinking` (default), `gemini-web-flash`, `gemini-web-pro`, `gemini-web-flash-lite` |
 | `POST /v1/chat/completions` | system, user, assistant and tool messages |
+| `POST /v1/messages` | Anthropic Messages API (Claude Code): streaming, `tool_use` / `tool_result`, images |
 | Streaming (`stream: true`) | server-sent events ending in `[DONE]`; `stream_options.include_usage` works |
 | Function calling (`tools`) | returns real `tool_calls` with `finish_reason: "tool_calls"`; `tool_choice` `auto` / `required` / a named function / `none` |
 | Images | `image_url` parts, as `data:` URLs or `http(s)` URLs |

@@ -108,6 +108,8 @@ SETTINGS: tuple[Setting, ...] = (
 
     Setting("profile", "Chrome profile folder", BROWSER, "path", "", "GEMINI_CODE_PROFILE",
             help="Holds a live Google session. Empty uses ~/.gemini-code/profile. Never share or commit it."),
+    Setting("gemini_url", "Gemini address", BROWSER, "text", "", "GEMINI_CODE_URL",
+            help="Only if your company gives Gemini its own address. Empty uses https://gemini.google.com."),
     Setting("chrome", "Chrome executable", BROWSER, "path", "", "GEMINI_CODE_CHROME",
             help="Only needed if Chrome isn't in its usual place."),
     Setting("shell", "Shell for commands", BROWSER, "text", "", "GEMINI_CODE_SHELL",
@@ -127,6 +129,9 @@ SETTINGS: tuple[Setting, ...] = (
             help="Anything other than localhost also needs an API key, because it exposes your Gemini account."),
     Setting("api_port", "Port", API, "int", 8787, "GEMINI_CODE_API_PORT", minimum=1, maximum=65535),
     Setting("api_tabs", "Parallel tabs", API, "int", 2, "GEMINI_CODE_API_TABS", minimum=1, maximum=8),
+    Setting("api_inline_chars", "Attach prompts longer than", API, "int", 20000, "GEMINI_CODE_API_INLINE_CHARS",
+            minimum=1000, maximum=1000000,
+            help="Characters. Longer prompts (Claude Code's are ~110 KB) go to Gemini as a file instead of being typed in."),
     Setting("api_key", "API key", API, "secret", "", "GEMINI_CODE_API_KEY",
             help="Stored unencrypted in ~/.gemini-code/ui-settings.json."),
     Setting("api_queue", "Requests that may wait for a tab", API, "int", 8, "GEMINI_CODE_API_QUEUE", maximum=1000,
