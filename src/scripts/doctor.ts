@@ -30,6 +30,7 @@ export async function doctor(): Promise<void> {
   // Node
   const major = Number(process.versions.node.split(".")[0]);
   if (major >= 20) ok(`Node.js ${process.version}`);
+  else bad(`Node.js ${process.version} — needs 20+. Install from https://nodejs.org or: nvm install 20`);
   if (process.platform === "win32") {
     const shell = resolveShell();
     const name = shell === true ? "cmd.exe" : String(shell).split(/[\\/]/).pop();
@@ -38,7 +39,6 @@ export async function doctor(): Promise<void> {
     else warn("shell for commands: cmd.exe — install Git for Windows so commands run in bash (https://git-scm.com/download/win)");
     if (!process.env.WT_SESSION && !process.env.TERM_PROGRAM) warn("legacy console detected — Windows Terminal renders this tool's output better (Microsoft Store: Windows Terminal)");
   }
-  else bad(`Node.js ${process.version} — needs 20+. Install from https://nodejs.org or: nvm install 20`);
 
   // Playwright present (the one runtime dependency)
   try {

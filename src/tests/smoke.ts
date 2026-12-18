@@ -1545,7 +1545,7 @@ async function main() {
     const [result] = await runParallelTasks([{ name: "w", prompt: "p" }], {
       parent: fakeParent,
       context: {},
-      log: (m: string) => { if (process.env.DBG) console.error("LOG", m); },
+      log: () => {},
       createSession: () => ({ runTask: async () => huge }),
     });
     assert.ok(
@@ -1648,7 +1648,7 @@ async function main() {
       {
         parent: fakeParent,
         context: {},
-        log: (m: string) => { if (process.env.DBG) console.error("LOG", m); },
+        log: () => {},
         createSession: () => ({
           runTask: async (task: string) => {
             await new Promise((r) => setTimeout(r, 30));
@@ -1682,7 +1682,7 @@ async function main() {
       {
         parent: fakeParent,
         context: {},
-        log: (m: string) => { if (process.env.DBG) console.error("LOG", m); },
+        log: () => {},
         createSession: () => ({
           runTask: async (task: string) => {
             if (task === "boom") throw new Error("worker exploded");
@@ -1704,7 +1704,7 @@ async function main() {
     const tool = createDelegateTool({
       parent: {} as never,
       context: {},
-      log: (m: string) => { if (process.env.DBG) console.error("LOG", m); },
+      log: () => {},
       createSession: () => ({ runTask: async () => "x" }),
     });
     assert.match((await tool.run({})).output, /non-empty array/);
@@ -1718,7 +1718,7 @@ async function main() {
     const delegate = createDelegateTool({
       parent: {} as never,
       context: {},
-      log: (m: string) => { if (process.env.DBG) console.error("LOG", m); },
+      log: () => {},
       createSession: () => ({ runTask: async () => "x" }),
     });
     const main = new AgentSession(driver, {}, [delegate]);
@@ -2371,7 +2371,7 @@ async function main() {
       port,
       tabs: 1,
       allowedOrigins: [],
-      log: (m: string) => { if (process.env.DBG) console.error("LOG", m); },
+      log: () => {},
       ...extra,
     });
     return { driver, server, base: `http://127.0.0.1:${port}` };
