@@ -28,6 +28,19 @@ composer, Gemini's reply is parsed back out, and any tools it asks for run
 The version is 0.1.0.
 ```
 
+## Quick start (macOS / Linux)
+
+One command installs everything (Node and Python via Homebrew if missing, the agent,
+the desktop app) and puts it on your PATH:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aayxshkumar/gemini-code/main/install.sh | bash
+```
+
+Then open a new terminal, `cd` into a project and run `gemini-code`. The desktop app
+is `gemini-code-ui` (on macOS also **Gemini Code** in Spotlight). Run the same command
+again to update. Windows: see [Install](#install).
+
 ---
 
 ## Read this first
@@ -107,7 +120,27 @@ in CI on every push, so they are tested, not assumed.
 curl -fsSL https://raw.githubusercontent.com/aayxshkumar/gemini-code/main/install.sh | bash
 ```
 
-or from a clone: `./setup.sh`. Same behaviour as the Windows path.
+That one line does everything, with no sudo:
+
+- installs **Node.js 20+** (and **Python 3.10+** for the desktop app) with Homebrew if
+  they're missing
+- clones `main` into `~/.gemini-code/app` and builds it
+- sets up the [desktop app](#desktop-app) in its own Python venv
+- puts `gemini-code` and `gemini-code-ui` in `~/.local/bin` and adds that to your PATH
+  (`~/.zshrc`, or `~/.bash_profile` / `~/.bashrc` for bash)
+- on macOS, adds **Gemini Code.app** to `~/Applications`, so Spotlight and Launchpad find it
+- runs `gemini-code doctor`
+
+Open a new terminal afterwards (or `exec $SHELL -l`), then just run `gemini-code`.
+Running the same line again updates in place; your sign-in and settings are kept.
+
+Options, set before `bash`: `GEMINI_CODE_NO_UI=1` skips the desktop app,
+`GEMINI_CODE_NO_PATH=1` leaves your shell profile alone, `GEMINI_CODE_REF=<branch>`
+installs another branch, `PREFIX=<dir>` changes where the launchers go. For example:
+`curl -fsSL .../install.sh | GEMINI_CODE_NO_UI=1 bash`.
+
+To work on the code instead, clone it and run `./setup.sh`, which points `gemini-code`
+at your checkout.
 
 ### New machine checklist
 
@@ -138,13 +171,15 @@ On an older Node, [nvm](https://github.com/nvm-sh/nvm) is the quickest fix:
 
 ### Updating
 
-Re-run the installer (it replaces the installed copy), or in a clone:
+Re-run the install command (it updates `~/.gemini-code/app` in place), or in a clone:
 `git pull && npm run build`.
 
 ### Uninstalling
 
 ```bash
-rm -f ~/.local/bin/gemini-code   # the launcher (installer route)
+rm -f ~/.local/bin/gemini-code ~/.local/bin/gemini-code-ui   # the launchers (installer route)
+rm -rf ~/Applications/"Gemini Code.app"                      # macOS app shortcut
+# and delete the "# added by gemini-code installer" lines from ~/.zshrc
 npm unlink -g gemini-code        # if you installed from source
 rm -rf ~/.gemini-code            # app + Chrome profile (this signs you out)
 ```
@@ -585,6 +620,9 @@ putting it behind a public service.
 ## Desktop app
 
 A native app (PySide6, no web server) with the chat and every setting in one window.
+
+**macOS / Linux:** the [one-line install](#macos--linux) sets it up. Open it with
+`gemini-code-ui`, or on macOS search **Gemini Code** in Spotlight.
 
 Download it from the [latest release](https://github.com/aayxshkumar/gemini-code/releases/latest).
 Node.js and the agent are inside, so Google Chrome is all you need installed.
