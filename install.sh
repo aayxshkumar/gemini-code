@@ -109,13 +109,38 @@ else
 fi
 ok "Source at $(git -C "$APP_DIR" rev-parse --short HEAD)"
 
-info "Installing dependencies and building (a minute or two)..."
+LOG="$HOME_DIR/install.log"
+: > "$LOG"
+build_failed() {
+  printf '  \033[31m✗\033[0m %s\n' "$1" >&2
+  echo >&2
+  echo "  ---- last lines of $LOG ----" >&2
+  tail -n 40 "$LOG" | sed 's/^/  | /' >&2
+  echo "  ----" >&2
+  echo >&2
+  info "Common causes:" >&2
+  info "  * no access to registry.npmjs.org (VPN, proxy or firewall): try another network," >&2
+  info "    or set your proxy: npm config set proxy http://host:port && npm config set https-proxy http://host:port" >&2
+  info "  * an old Node first on PATH: node -v must be 20 or newer (brew install node)" >&2
+  info "  * a broken npm cache: npm cache clean --force, then re-run the install command" >&2
+  info "Full log: $LOG" >&2
+  exit 1
+}
+
+info "Installing dependencies (npm, a minute or two; log: $LOG)..."
 (
   cd "$APP_DIR"
-  npm ci --no-audit --no-fund --silent >/dev/null 2>&1 || npm install --no-audit --no-fund --silent >/dev/null
-  [ -f dist/cli.js ] || npm run build --silent >/dev/null
-) || die "Build failed. Run it by hand to see why: cd $APP_DIR && npm install && npm run build"
-[ -f "$APP_DIR/dist/cli.js" ] || die "Build produced no dist/cli.js"
+  rm -rf node_modules
+  npm ci --no-audit --no-fund --ignore-scripts --loglevel=error >>"$LOG" 2>&1 \
+    || { echo "--- npm ci failed, trying npm install ---" >>"$LOG"; npm install --no-audit --no-fund --ignore-scripts --loglevel=error >>"$LOG" 2>&1; }
+) || build_failed "Installing npm dependencies failed."
+# esbuild's postinstall fetches its native binary; it's only a dev tool, so failure isn't fatal.
+( cd "$APP_DIR" && npm rebuild esbuild >>"$LOG" 2>&1 ) || echo "(esbuild postinstall failed; not needed for the build)" >>"$LOG"
+ok "Dependencies installed"
+
+info "Building..."
+( cd "$APP_DIR" && npm run build >>"$LOG" 2>&1 ) || build_failed "Build failed (TypeScript compile)."
+[ -f "$APP_DIR/dist/cli.js" ] || build_failed "Build produced no dist/cli.js"
 ok "Built"
 
 # --------------------------------------------------------------- launchers
